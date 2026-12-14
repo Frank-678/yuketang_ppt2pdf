@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         雨课堂 · 学习日志批量下载
 // @namespace    https://github.com/Frank-678/yuketang_ppt2pdf
-// @version      1.0.0
+// @version      1.1.0
 // @match        https://*.yuketang.cn/*
 // @noframes
 // @grant        GM_xmlhttpRequest
@@ -124,6 +124,17 @@
         throw Error(clicked ? '未读到报告页幻灯片，请检查课件是否可查看' : '未找到对应课堂，请检查登录或列表加载');
     }
 
+    let cancelPending;
+    function bounded(task, ms, message) {
+        let timer;
+        return new Promise((resolve, reject) => {
+            timer = setTimeout(() => reject(Error(message)), ms);
+            cancelPending = () => reject(Error('已停止'));
+            task.then(resolve, reject);
+            if (stopped) cancelPending();
+        }).finally(() => { clearTimeout(timer); cancelPending = null; });
+    }
+
     function imageBlob(url) {
         const host = new URL(url).hostname;
         if (!/(^|\.)yuketang\.cn$/.test(host)) throw Error('暂不支持图片域名 ' + host);
@@ -141,16 +152,21 @@
         if (ppt) ppt.layout = 'LAYOUT_WIDE';
         for (const [i, url] of urls.entries()) {
             if (stopped) return;
-            status.textContent = label + ' · 第 ' + (i+1) + '/' + urls.length + ' 页';
-            const bitmap = await createImageBitmap(await imageBlob(url));
+            const page = (i+1) + '/' + urls.length;
+            status.textContent = label + ' · 读取图片 ' + page;
+            const blob = await bounded(imageBlob(url), 25000, '第 ' + page + ' 页请求超时');
+            const bitmap = await bounded(createImageBitmap(blob), 15000, '第 ' + page + ' 页解码超时');
             const canvas = document.createElement('canvas');
-            const w = canvas.width = bitmap.width, h = canvas.height = bitmap.height;
+            const ratio = Math.min(1, 2560 / Math.max(bitmap.width, bitmap.height));
+            const w = canvas.width = Math.round(bitmap.width * ratio);
+            const h = canvas.height = Math.round(bitmap.height * ratio);
             const ctx = canvas.getContext('2d');
             ctx.fillStyle = 'white';
             ctx.fillRect(0, 0, w, h);
-            ctx.drawImage(bitmap, 0, 0);
+            ctx.drawImage(bitmap, 0, 0, w, h);
             bitmap.close();
-            const data = canvas.toDataURL('image/jpeg', 0.95);
+            const data = canvas.toDataURL('image/jpeg', 0.91);
+            canvas.width = canvas.height = 0;
             if (pdf) {
                 const jpg = await pdf.embedJpg(data);
                 pdf.addPage([w,h]).drawImage(jpg, {x:0,y:0,width:w,height:h});
@@ -159,17 +175,52 @@
                 ppt.addSlide().addImage({data, x:(40/3-w*scale)/2, y:(7.5-h*scale)/2, w:w*scale, h:h*scale});
             }
         }
-        return pdf ? pdf.save() : ppt.write({outputType:'arraybuffer'});
+        const stage = label + ' · 正在生成 ' + type.toUpperCase() + '（' + urls.length + ' 页）';
+        status.textContent = stage;
+        await sleep(60);
+        if (stopped) return;
+        const since = Date.now();
+        const ticker = setInterval(() => {
+            status.textContent = stage + ' · ' + Math.floor((Date.now()-since)/1000) + ' 秒';
+        }, 1000);
+        try {
+            return await bounded(pdf ? pdf.save() : ppt.write({outputType:'arraybuffer'}),
+                90000, '生成文件超时，建议单独重试或切换格式');
+        } finally { clearInterval(ticker); }
     }
 
     start.onclick = async () => {
-        if (busy) { stopped = true; refresh(); return; }
+        if (busy) { stopped = true; cancelPending?.(); refresh(); return; }
         const queue = rows.filter(r => r.box.checked);
         const source = location.href;
         const tab = queue[0].card.closest('.el-tab-pane')?.getAttribute('aria-labelledby');
         const type = format.value;
-        const zip = new JSZip(), errors = [];
+        const errors = [];
+        let zip = new JSZip(), size = 0, part = 0, pending = [];
+        const batch = Date.now();
+        async function savePart() {
+            if (!pending.length) return;
+            const label = '正在打包第 ' + (part+1) + ' 批';
+            status.textContent = label;
+            const blob = await Promise.race([zip.generateAsync({type:'blob'}, meta => {
+                const progress = label + ' · ' + Math.floor(meta.percent) + '%';
+                if (status.textContent !== progress) status.textContent = progress;
+            }), sleep(90000).then(() => { throw Error('ZIP 打包超时'); })]);
+            const link = document.createElement('a');
+            link.href = URL.createObjectURL(blob);
+            link.download = '课堂课件-' + batch + '-' + (++part) + '.zip';
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+            for (const item of pending) {
+                if (item.box.getAttribute('aria-label') === item.name) item.box.checked = false;
+            }
+            done += pending.length;
+            pending = [];
+            zip = new JSZip();
+            size = 0;
+        }
         let done = 0;
+        if (queue.length > 5) status.title = '请允许浏览器下载多个文件';
         busy = true;
         stopped = false;
         refresh();
@@ -189,22 +240,17 @@
                     if (stopped) break;
                     const name = row.name.replace(/[\\/:*?"<>|]/g, '-').slice(0,100);
                     zip.file(String(i+1).padStart(3,'0') + ' ' + name + '.' + type, file);
-                    done++;
-                    if (row.box.getAttribute('aria-label') === row.name) row.box.checked = false;
+                    size += file.byteLength;
+                    pending.push(row);
                 } catch (e) {
                     if (!stopped) errors.push(row.name + ' · ' + e.message);
                 } finally { frame.remove(); }
+                if (size >= 96 * 1024 * 1024 || pending.length >= 5) await savePart();
             }
-            if (done) {
-                const link = document.createElement('a');
-                link.href = URL.createObjectURL(await zip.generateAsync({type:'blob'}));
-                link.download = '课堂课件-' + done + '份.zip';
-                link.click();
-                setTimeout(() => URL.revokeObjectURL(link.href), 60000);
-            }
-            status.textContent = [(stopped ? '已停止，' : '') + '已打包 ' + done + ' 份，失败 ' + errors.length + ' 份', ...errors].join('\n');
+            await savePart();
+            status.textContent = [(stopped ? '已停止，' : '') + '已打包 ' + done + ' 份（' + part + ' 个 ZIP），失败 ' + errors.length + ' 份', ...errors].join('\n');
         } catch (e) {
-            queue.forEach(r => { r.box.checked = true; });
+
             status.textContent = '打包失败，请分批重试。' + e.message;
         } finally { busy = false; refresh(); }
     };
